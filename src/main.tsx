@@ -75,10 +75,14 @@ function App() {
     </form></main>
   </div>;
 
-  return <><header className="header"><div className="header-inner"><Brand /><div className="account"><button className="secondary header-register" disabled={busy} onClick={() => { setRegistration(true); setError(''); setNotice(''); }}>＋ 선수 등록</button><span><i /> 관리자</span><button className="text-button" disabled={busy} onClick={() => void run(async () => { await api('/logout', 'POST'); setSession('out'); setDays([]); setSelected(null); setRegistration(false); })}>로그아웃</button></div></div></header>
+  return <><header className="header"><div className="header-inner"><Brand /><div className="account"><button className="secondary header-register" disabled={busy} onClick={() => { setRegistration(true); setError(''); setNotice(''); }}>선수 편집</button><span><i /> 관리자</span><button className="text-button" disabled={busy} onClick={() => void run(async () => { await api('/logout', 'POST'); setSession('out'); setDays([]); setSelected(null); setRegistration(false); })}>로그아웃</button></div></div></header>
     <main className="container">
       {error && <div className="error" role="alert">{error}</div>}{notice && <div className="notice" role="status">{notice}</div>}
-      {registration ? <PlayerRegistration players={players} busy={busy} back={() => { setRegistration(false); setNotice(''); setError(''); }} register={async name => { let saved = false; await run(async () => { setPlayers(await api<string[]>('/players', 'POST', { name })); setNotice('선수를 등록했어요.'); saved = true; }); return saved; }} /> : !day ? <>
+      {registration ? <PlayerRegistration players={players} busy={busy} back={() => { setRegistration(false); setNotice(''); setError(''); }} register={async name => { let saved = false; await run(async () => { setPlayers(await api<string[]>('/players', 'POST', { name })); setNotice('선수를 등록했어요.'); saved = true; }); return saved; }} remove={async name => {
+        let removed = false;
+        await run(async () => { const data = await api<{ players: string[]; matchdays: Matchday[] }>('/players', 'DELETE', { name }); setPlayers(data.players); setDays(data.matchdays); setNotice('선수를 삭제했어요. 이전 경기 기록은 유지됩니다.'); removed = true; });
+        return removed;
+      }} /> : !day ? <>
         <section className="page-heading"><div><span className="eyebrow green">THE MATCHDAY ARCHIVE</span><h1>우리의 매치데이<span className="heading-dot">.</span></h1><p className="muted">함께 땀 흘린 날들, 한 판씩 쌓이는 우리 팀의 기록.</p></div><button className="primary" disabled={busy || loadingDays} onClick={() => void createToday()}>＋ {days.some(d => d.date === koreaDate()) ? '오늘의 매치데이 열기' : '오늘 매치데이 만들기'}</button></section>
         <section className="stats" aria-label="기록 요약"><div><span>함께한 매치데이</span><strong>{days.length}<small>일</small></strong></div><div><span>기록한 경기</span><strong>{totalMatches}<small>판</small></strong></div><div><span>최근 매치데이</span><strong className="recent-date">{days[0]?.date.replaceAll('-', '.') ?? '아직 없어요'}</strong></div></section>
         <div className="section-title"><h2>매치데이 목록 <span>{days.length}</span></h2><span className="muted">최근 날짜순</span></div>
@@ -87,8 +91,14 @@ function App() {
         let saved = false;
         await run(async () => { updateDay(await api<Matchday>(`/matchdays/${day.id}/players`, 'PUT', { players })); setNotice('참여 명단을 저장했어요.'); saved = true; });
         return saved;
-      }} generate={() => run(async () => { updateDay(await api<Matchday>(`/matchdays/${day.id}/draft`, 'POST')); })} saveMatch={(draftId, winner) => run(async () => {
-        updateDay(await api<Matchday>(`/matchdays/${day.id}/matches`, 'POST', { draftId, winner })); setNotice('경기 결과를 기록했어요.');
+      }} generate={async groups => {
+        let saved = false;
+        await run(async () => { updateDay(await api<Matchday>(`/matchdays/${day.id}/draft`, 'POST', groups ? { mode: 'manual', groups } : { mode: 'random' })); saved = true; });
+        return saved;
+      }} undoMatch={(matchId, revision) => run(async () => {
+        updateDay(await api<Matchday>(`/matchdays/${day.id}/matches/${matchId}/undo`, 'POST', { revision })); setNotice('결과를 되돌렸어요. 해당 경기에서 승리한 선수들을 다시 선택해주세요.');
+      })} saveMatch={(draftId, winner, revision) => run(async () => {
+        updateDay(await api<Matchday>(`/matchdays/${day.id}/matches`, 'POST', { draftId, winner, revision })); setNotice('경기 결과를 기록했어요.');
       })} />}
       <footer>JOKGU NOTE <span>함께 뛰고, 함께 기록하다.</span></footer>
     </main></>;

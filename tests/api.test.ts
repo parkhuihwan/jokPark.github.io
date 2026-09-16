@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import request from 'supertest';
-import { koreaDate, teamEntries } from '../shared/types.js';
+import { koreaDate, matchPairings, teamEntries } from '../shared/types.js';
 
 const directory = await mkdtemp(join(tmpdir(), 'jokgu-test-'));
 process.env.DATA_FILE = join(directory, 'matchdays.json');
@@ -63,7 +63,7 @@ test('legacy players, registration, randomized drafts and idempotent results', a
   await agent.get('/api/matchdays').expect(401);
 });
 
-test('team count boundaries, balanced sizes, C/D results and persistence', async () => {
+test('team count boundaries, balanced round-robin pairings and independent results', async () => {
   await agent.post('/api/login').send({ username: 'admin', password: '1234567' }).expect(200);
   const players = Array.from({ length: 20 }, (_, i) => `Player${i + 1}`);
   for (const name of players) await agent.post('/api/players').send({ name }).expect(200);
@@ -80,11 +80,102 @@ test('team count boundaries, balanced sizes, C/D results and persistence', async
     assert.deepEqual(teams.flatMap(t => t.players).sort(), [...roster].sort());
     const reloaded = (await agent.get('/api/matchdays')).body[0];
     assert.deepEqual(reloaded.draft, draft);
-    if (count === 11) await agent.post(`${endpoint}/matches`).send({ draftId: draft.id, winner: 'D' }).expect(400);
-    const winner = teams.at(-1)!.id;
-    const saved = (await agent.post(`${endpoint}/matches`).send({ draftId: draft.id, winner }).expect(200)).body;
-    assert.equal(saved.matches.at(-1).winner, winner);
-    assert.deepEqual(teamEntries(saved.matches.at(-1)), teams);
+    const pairs = matchPairings(draft);
+    assert.equal(pairs.length, teams.length * (teams.length - 1) / 2);
+    assert.equal(new Set(pairs.map(p => p.id)).size, pairs.length);
+    for (const team of teams) assert.equal(pairs.filter(p => [p.teamA, p.teamB].some(names => names.join() === team.players.join())).length, teams.length - 1);
+    await agent.post(`${endpoint}/matches`).send({ draftId: pairs[0].id, winner: 'D' }).expect(400);
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      const winner = i % 2 ? 'B' : 'A';
+      const saved = (await agent.post(`${endpoint}/matches`).send({ draftId: pair.id, winner }).expect(200)).body;
+      assert.equal(saved.matches.at(-1).winner, winner);
+      assert.deepEqual(teamEntries(saved.matches.at(-1)), teamEntries(pair));
+      if (i < pairs.length - 1) {
+        assert.deepEqual(saved.draft, draft);
+        await agent.post(`${endpoint}/draft`).expect(409);
+        assert.deepEqual((await agent.get('/api/matchdays')).body[0].draft, draft);
+      } else assert.equal(saved.draft, undefined);
+    }
+  }
+});
+
+test('undo preserves teams, order and draft; revision prevents stale result writes', async () => {
+  await agent.post('/api/login').send({ username: 'admin', password: '1234567' }).expect(200);
+  const day = (await agent.post('/api/matchdays')).body;
+  const endpoint = `/api/matchdays/${day.id}`;
+  const active = (await agent.post(`${endpoint}/draft`).expect(200)).body.draft;
+  const original = day.matches[0];
+  const undone = (await agent.post(`${endpoint}/matches/${original.id}/undo`).send({ revision: 0 }).expect(200)).body;
+  assert.equal(undone.matches.length, day.matches.length);
+  assert.equal(undone.matches[0].winner, null);
+  assert.equal(undone.matches[0].revision, 1);
+  assert.deepEqual(teamEntries(undone.matches[0]), teamEntries(original));
+  assert.deepEqual(undone.draft, active);
+  await agent.post(`${endpoint}/matches/${original.id}/undo`).send({ revision: 0 }).expect(409);
+  await agent.post(`${endpoint}/matches`).send({ draftId: original.id, winner: original.winner }).expect(409);
+  await agent.post(`${endpoint}/matches`).send({ draftId: original.id, winner: 'D', revision: 1 }).expect(400);
+  assert.equal((await agent.get('/api/matchdays')).body[0].matches[0].winner, null);
+  const correctedWinner = original.winner === 'A' ? 'B' : 'A';
+  await Promise.all([1, 2].map(() => agent.post(`${endpoint}/matches`).send({ draftId: original.id, winner: correctedWinner, revision: 1 }).expect(200)));
+  const saved = (await agent.get('/api/matchdays')).body[0];
+  assert.equal(saved.matches.length, day.matches.length);
+  assert.equal(saved.matches[0].winner, correctedWinner);
+  assert.equal(saved.matches[0].revision, 2);
+  assert.equal(saved.matches[0].id, original.id);
+  assert.deepEqual(saved.draft, active);
+  assert.deepEqual(saved.matches.slice(1), day.matches.slice(1));
+  await agent.post(`${endpoint}/matches/missing/undo`).send({ revision: 0 }).expect(404);
+  await request(app).post(`${endpoint}/matches/${original.id}/undo`).send({ revision: 2 }).expect(401);
+});
+
+test('player deletion persists without resurrecting historical names and preserves records', async () => {
+  await agent.post('/api/login').send({ username: 'admin', password: '1234567' }).expect(200);
+  const day = (await agent.post('/api/matchdays')).body;
+  const endpoint = `/api/matchdays/${day.id}`;
+  await agent.post(`${endpoint}/draft`).expect(200);
+  await request(app).delete('/api/players').send({ name: 'Player1' }).expect(401);
+  await agent.delete('/api/players').send({ name: '' }).expect(400);
+  const removed = (await agent.delete('/api/players').send({ name: 'Player1' }).expect(200)).body;
+  assert.ok(!removed.players.includes('Player1'));
+  const updated = removed.matchdays.find((d: { id: string }) => d.id === day.id);
+  assert.ok(!updated.players.includes('Player1'));
+  assert.equal(updated.draft, undefined);
+  assert.deepEqual(updated.matches, day.matches);
+  assert.ok(!(await agent.get('/api/players')).body.includes('Player1'));
+  await agent.put(`${endpoint}/players`).send({ players: ['Player1'] }).expect(400);
+  await agent.delete('/api/players').send({ name: 'Player1' }).expect(200);
+  await agent.post('/api/players').send({ name: 'Player1' }).expect(200);
+  assert.ok((await agent.get('/api/players')).body.includes('Player1'));
+  assert.ok(!(await agent.get('/api/matchdays')).body[0].players.includes('Player1'));
+  const roster = (await agent.get('/api/players')).body;
+  for (const name of roster) await agent.delete('/api/players').send({ name }).expect(200);
+  assert.deepEqual((await agent.get('/api/players')).body, []);
+  assert.deepEqual((await agent.get('/api/matchdays')).body[0].matches, day.matches);
+});
+
+test('manual teams validate membership, duplicates, count and balance; preserve exact choices', async () => {
+  const players = Array.from({ length: 15 }, (_, i) => `Manual${i + 1}`);
+  for (const name of players) await agent.post('/api/players').send({ name }).expect(200);
+  const day = (await agent.post('/api/matchdays')).body;
+  const endpoint = `/api/matchdays/${day.id}`;
+  for (const count of [4, 11, 15]) {
+    const roster = players.slice(0, count);
+    await agent.put(`${endpoint}/players`).send({ players: roster }).expect(200);
+    const number = count < 11 ? 2 : count < 15 ? 3 : 4;
+    const groups = Array.from({ length: number }, (_, i) => roster.filter((_, j) => j % number === i));
+    await agent.post(`${endpoint}/draft`).send({ mode: 'manual', groups: groups.slice(1) }).expect(400);
+    await agent.post(`${endpoint}/draft`).send({ mode: 'manual', groups: [groups[0], ...groups.slice(1).map(g => [groups[0][0], ...g.slice(1)])] }).expect(400);
+    await agent.post(`${endpoint}/draft`).send({ mode: 'manual', groups: [['Unknown', ...groups[0].slice(1)], ...groups.slice(1)] }).expect(400);
+    const unbalanced = groups.map(g => [...g]);
+    unbalanced[0].push(unbalanced[1].pop()!);
+    await agent.post(`${endpoint}/draft`).send({ mode: 'manual', groups: unbalanced }).expect(400);
+    const created = (await agent.post(`${endpoint}/draft`).send({ mode: 'manual', groups }).expect(200)).body;
+    assert.deepEqual(teamEntries(created.draft).map(t => t.players), groups);
+    assert.deepEqual((await agent.get('/api/matchdays')).body[0].draft, created.draft);
+    const pairs = matchPairings(created.draft);
+    for (const pair of pairs) await agent.post(`${endpoint}/matches`).send({ draftId: pair.id, winner: 'B' }).expect(200);
+    assert.equal((await agent.get('/api/matchdays')).body[0].draft, undefined);
   }
 });
 

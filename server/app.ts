@@ -1,6 +1,6 @@
 import express from 'express';
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import { koreaDate, teamCount, teamEntries, type Database, type Matchday, type Teams } from '../shared/types.js';
+import { koreaDate, matchPairings, teamCount, teamEntries, type Database, type Matchday, type Teams } from '../shared/types.js';
 import { store } from './store.js';
 
 const app = express();
@@ -38,7 +38,7 @@ app.use('/api', (req, res, next) => {
 });
 app.get('/api/session', (_req, res) => { res.json({ username: 'admin' }); });
 function registry(data: Database) {
-  return [...new Set([...(data.players ?? []), ...data.matchdays.flatMap(d => [...d.players, ...d.matches.flatMap(m => teamEntries(m).flatMap(t => t.players))])])];
+  return data.players ?? [...new Set(data.matchdays.flatMap(d => [...d.players, ...d.matches.flatMap(m => teamEntries(m).flatMap(t => t.players))]))];
 }
 app.get('/api/players', async (_req, res) => { res.json(await store(registry)); });
 app.post('/api/players', async (req, res) => {
@@ -52,6 +52,17 @@ app.post('/api/players', async (req, res) => {
 });
 app.get('/api/matchdays', async (_req, res) => {
   res.json(await store(data => [...data.matchdays].sort((a, b) => b.date.localeCompare(a.date))));
+});
+app.delete('/api/players', async (req, res) => {
+  const [name] = names([req.body?.name]);
+  res.json(await store(data => {
+    data.players = registry(data).filter(player => player !== name);
+    for (const day of data.matchdays) {
+      day.players = day.players.filter(player => player !== name);
+      if (day.draft && teamEntries(day.draft).some(team => team.players.includes(name))) delete day.draft;
+    }
+    return { players: data.players, matchdays: [...data.matchdays].sort((a, b) => b.date.localeCompare(a.date)) };
+  }, true));
 });
 app.post('/api/matchdays', async (_req, res) => {
   const day = await store(data => {
@@ -94,6 +105,18 @@ app.post('/api/matchdays/:id/draft', async (req, res) => {
   res.json(await store(data => {
     const day = findDay(data.matchdays, req.params.id);
     if (day.players.length < 2) throw new InputError('참여 선수를 2명 이상 선택해주세요.');
+    if (day.draft && matchPairings(day.draft).some(pair => day.matches.some(m => m.id === pair.id))) throw new InputError('현재 편성의 모든 경기 결과를 기록한 뒤 새 매치를 생성해주세요.', 409);
+    if (req.body?.mode === 'manual') {
+      if (!Array.isArray(req.body.groups) || req.body.groups.length !== teamCount(day.players.length)) throw new InputError('참여 인원에 맞는 팀 수로 편성해주세요.');
+      const groups = req.body.groups.map((group: unknown) => names(group)) as string[][];
+      const assigned = groups.flat();
+      if (groups.some(group => !group.length) || assigned.length !== day.players.length || new Set(assigned).size !== assigned.length || assigned.some(p => !day.players.includes(p))) throw new InputError('참여 선수 전원을 중복 없이 한 팀씩 배정해주세요.');
+      const sizes = groups.map(group => group.length);
+      if (Math.max(...sizes) - Math.min(...sizes) > 1) throw new InputError('팀별 인원 차이는 최대 1명으로 맞춰주세요.');
+      day.draft = { id: randomUUID(), teamA: groups[0], teamB: groups[1], ...(groups[2] ? { teamC: groups[2] } : {}), ...(groups[3] ? { teamD: groups[3] } : {}) };
+      return day;
+    }
+    if (req.body?.mode && req.body.mode !== 'random') throw new InputError('올바른 매치 생성 방식을 선택해주세요.');
     const shuffled = [...day.players];
     for (let i = shuffled.length - 1; i > 0; i--) {
       const j = randomInt(i + 1);
@@ -123,21 +146,43 @@ app.post('/api/matchdays/:id/draft', async (req, res) => {
     return day;
   }, true));
 });
+app.post('/api/matchdays/:id/matches/:matchId/undo', async (req, res) => {
+  res.json(await store(data => {
+    const day = findDay(data.matchdays, req.params.id);
+    const match = day.matches.find(m => m.id === req.params.matchId);
+    if (!match) throw new InputError('경기 기록을 찾을 수 없습니다.', 404);
+    if (req.body?.revision !== (match.revision ?? 0)) throw new InputError('경기 결과가 변경됐습니다. 새로고침해주세요.', 409);
+    if (match.winner !== null) {
+      match.winner = null;
+      match.revision = (match.revision ?? 0) + 1;
+    }
+    return day;
+  }, true));
+});
 app.post('/api/matchdays/:id/matches', async (req, res) => {
-  const { winner, draftId } = req.body ?? {};
+  const { winner, draftId, revision } = req.body ?? {};
   if (winner !== 'A' && winner !== 'B' && winner !== 'C' && winner !== 'D') throw new InputError('승리 팀을 선택해주세요.');
   if (typeof draftId !== 'string' || !draftId) throw new InputError('매치를 먼저 생성해주세요.');
   res.json(await store(data => {
     const day = findDay(data.matchdays, req.params.id);
     const existing = day.matches.find(m => m.id === draftId);
     if (existing) {
+      if (existing.winner === null) {
+        if (revision !== existing.revision) throw new InputError('경기 상태가 변경됐습니다. 새로고침 후 다시 선택해주세요.', 409);
+        if (!teamEntries(existing).some(t => t.id === winner)) throw new InputError('편성된 팀 중 승리 팀을 선택해주세요.');
+        existing.winner = winner;
+        existing.revision = (existing.revision ?? 0) + 1;
+        if (day.draft && matchPairings(day.draft).every(pair => day.matches.some(m => m.id === pair.id && m.winner !== null))) delete day.draft;
+        return day;
+      }
       if (existing.winner !== winner) throw new InputError('이미 다른 결과로 기록된 경기입니다. 새로고침해주세요.', 409);
       return day;
     }
-    if (!day.draft || day.draft.id !== draftId) throw new InputError('팀 편성이 변경됐습니다. 새로고침 후 다시 확인해주세요.', 409);
-    if (!teamEntries(day.draft).some(t => t.id === winner)) throw new InputError('편성된 팀 중 승리 팀을 선택해주세요.');
-    day.matches.push({ ...day.draft, winner, createdAt: new Date().toISOString() });
-    delete day.draft;
+    const pair = day.draft && matchPairings(day.draft).find(pair => pair.id === draftId);
+    if (!pair) throw new InputError('팀 편성이 변경됐습니다. 새로고침 후 다시 확인해주세요.', 409);
+    if (winner !== 'A' && winner !== 'B') throw new InputError('이 경기에 참여하는 두 팀 중 승리 팀을 선택해주세요.');
+    day.matches.push({ ...pair, winner, createdAt: new Date().toISOString() });
+    if (day.draft && matchPairings(day.draft).every(pair => day.matches.some(m => m.id === pair.id && m.winner !== null))) delete day.draft;
     return day;
   }, true));
 });

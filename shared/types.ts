@@ -9,9 +9,19 @@ export function teamEntries(teams: Teams): { id: TeamId; players: string[] }[] {
 }
 export type Match = Teams & {
   id: string;
-  winner: TeamId;
+  winner: TeamId | null;
+  revision?: number;
   createdAt: string;
 };
+
+export function matchPairings(draft: Teams & { id: string }) {
+  const teams = teamEntries(draft);
+  return teams.flatMap((team, i) => teams.slice(i + 1).map(opponent => ({
+    id: teams.length === 2 ? draft.id : `${draft.id}:${team.id}-${opponent.id}`,
+    teamA: team.players,
+    teamB: opponent.players,
+  })));
+}
 
 export type Matchday = {
   id: string;
