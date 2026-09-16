@@ -1,8 +1,15 @@
-export type Match = {
+export type TeamId = 'A' | 'B' | 'C' | 'D';
+export type Teams = { teamA: string[]; teamB: string[]; teamC?: string[]; teamD?: string[] };
+export function teamCount(players: number) { return players <= 10 ? 2 : players <= 14 ? 3 : 4; }
+export function teamEntries(teams: Teams): { id: TeamId; players: string[] }[] {
+  return (['A', 'B', 'C', 'D'] as const).flatMap(id => {
+    const players = teams[`team${id}`];
+    return players?.length ? [{ id, players }] : [];
+  });
+}
+export type Match = Teams & {
   id: string;
-  teamA: string[];
-  teamB: string[];
-  winner: 'A' | 'B';
+  winner: TeamId;
   createdAt: string;
 };
 
@@ -11,9 +18,10 @@ export type Matchday = {
   date: string;
   players: string[];
   matches: Match[];
+  draft?: Teams & { id: string };
 };
 
-export type Database = { matchdays: Matchday[] };
+export type Database = { matchdays: Matchday[]; players?: string[] };
 
 export function koreaDate(now = new Date()): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(now);

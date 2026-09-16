@@ -1,6 +1,6 @@
 import express from 'express';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { koreaDate, type Matchday } from '../shared/types.js';
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { koreaDate, teamCount, teamEntries, type Database, type Matchday, type Teams } from '../shared/types.js';
 import { store } from './store.js';
 
 const app = express();
@@ -37,6 +37,19 @@ app.use('/api', (req, res, next) => {
   next();
 });
 app.get('/api/session', (_req, res) => { res.json({ username: 'admin' }); });
+function registry(data: Database) {
+  return [...new Set([...(data.players ?? []), ...data.matchdays.flatMap(d => [...d.players, ...d.matches.flatMap(m => teamEntries(m).flatMap(t => t.players))])])];
+}
+app.get('/api/players', async (_req, res) => { res.json(await store(registry)); });
+app.post('/api/players', async (req, res) => {
+  const [name] = names([req.body?.name]);
+  res.json(await store(data => {
+    const players = registry(data);
+    if (players.includes(name)) throw new InputError('이미 등록된 선수입니다. 동명이인은 이름을 구분해주세요.');
+    data.players = [...players, name];
+    return data.players;
+  }, true));
+});
 app.get('/api/matchdays', async (_req, res) => {
   res.json(await store(data => [...data.matchdays].sort((a, b) => b.date.localeCompare(a.date))));
 });
@@ -70,23 +83,61 @@ app.put('/api/matchdays/:id/players', async (req, res) => {
   const players = names(req.body?.players);
   res.json(await store(data => {
     const day = findDay(data.matchdays, req.params.id);
-    const used = day.matches.flatMap(m => [...m.teamA, ...m.teamB]);
-    if (used.some(p => !players.includes(p))) throw new InputError('이미 경기에 기록된 선수는 명단에서 제외할 수 없습니다.');
+    if (players.some(p => !registry(data).includes(p))) throw new InputError('선수 등록 후 참여 명단에서 선택해주세요.');
+    data.players = registry(data);
     day.players = players;
+    delete day.draft;
+    return day;
+  }, true));
+});
+app.post('/api/matchdays/:id/draft', async (req, res) => {
+  res.json(await store(data => {
+    const day = findDay(data.matchdays, req.params.id);
+    if (day.players.length < 2) throw new InputError('참여 선수를 2명 이상 선택해주세요.');
+    const shuffled = [...day.players];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    const count = teamCount(shuffled.length);
+    let offset = 0;
+    const groups = Array.from({ length: count }, (_, i) => {
+      const size = Math.floor(shuffled.length / count) + (i < shuffled.length % count ? 1 : 0);
+      const group = shuffled.slice(offset, offset + size);
+      offset += size;
+      return group;
+    });
+    // Avoid returning the same pairing on a redraw when alternatives exist.
+    if (day.draft && shuffled.length > 2) {
+      const same = (a: string[], b: string[]) => a.length === b.length && a.every(p => b.includes(p));
+      const old = teamEntries(day.draft);
+      if (old.length === count && groups.every(group => old.some(t => same(group, t.players)))) {
+        const a = randomInt(groups[0].length), b = randomInt(groups[1].length);
+        [groups[0][a], groups[1][b]] = [groups[1][b], groups[0][a]];
+      }
+    }
+    const teams: Teams = { teamA: groups[0], teamB: groups[1] };
+    if (groups[2]) teams.teamC = groups[2];
+    if (groups[3]) teams.teamD = groups[3];
+    day.draft = { id: randomUUID(), ...teams };
     return day;
   }, true));
 });
 app.post('/api/matchdays/:id/matches', async (req, res) => {
-  const teamA = names(req.body?.teamA);
-  const teamB = names(req.body?.teamB);
-  const winner = req.body?.winner;
-  if (!teamA.length || !teamB.length) throw new InputError('양 팀에 선수를 한 명 이상 선택해주세요.');
-  if (teamA.some(p => teamB.includes(p))) throw new InputError('한 선수는 한 팀에만 속할 수 있습니다.');
-  if (winner !== 'A' && winner !== 'B') throw new InputError('승리 팀을 선택해주세요.');
+  const { winner, draftId } = req.body ?? {};
+  if (winner !== 'A' && winner !== 'B' && winner !== 'C' && winner !== 'D') throw new InputError('승리 팀을 선택해주세요.');
+  if (typeof draftId !== 'string' || !draftId) throw new InputError('매치를 먼저 생성해주세요.');
   res.json(await store(data => {
     const day = findDay(data.matchdays, req.params.id);
-    if ([...teamA, ...teamB].some(p => !day.players.includes(p))) throw new InputError('명단에 등록된 선수만 선택할 수 있습니다.');
-    day.matches.push({ id: randomUUID(), teamA, teamB, winner, createdAt: new Date().toISOString() });
+    const existing = day.matches.find(m => m.id === draftId);
+    if (existing) {
+      if (existing.winner !== winner) throw new InputError('이미 다른 결과로 기록된 경기입니다. 새로고침해주세요.', 409);
+      return day;
+    }
+    if (!day.draft || day.draft.id !== draftId) throw new InputError('팀 편성이 변경됐습니다. 새로고침 후 다시 확인해주세요.', 409);
+    if (!teamEntries(day.draft).some(t => t.id === winner)) throw new InputError('편성된 팀 중 승리 팀을 선택해주세요.');
+    day.matches.push({ ...day.draft, winner, createdAt: new Date().toISOString() });
+    delete day.draft;
     return day;
   }, true));
 });
