@@ -1,0 +1,45 @@
+import { test, expect } from '@playwright/test';
+import { unlink } from 'node:fs/promises';
+
+test.afterAll(async () => { if (process.env.DATA_FILE) await unlink(process.env.DATA_FILE).catch(() => {}); });
+
+test('record a match, reload, view history and use mobile layout', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await page.getByLabel('아이디', { exact: true }).fill('admin');
+  await page.getByLabel('비밀번호', { exact: true }).fill('bad-password');
+  await page.getByRole('button', { name: '로그인 →' }).click();
+  await expect(page.getByRole('alert')).toContainText('아이디 또는 비밀번호');
+  await page.getByLabel('비밀번호', { exact: true }).fill('1234567');
+  await page.getByRole('button', { name: '로그인 →' }).click();
+  await expect(page.getByRole('heading', { name: '우리의 매치데이.' })).toBeVisible();
+  await page.getByRole('button', { name: '오늘 매치데이 만들기' }).click();
+  await page.getByLabel('선수 이름').fill('김민수\n이준호\n박지훈\n최현우');
+  await page.getByRole('button', { name: '명단 저장' }).click();
+  await expect(page.getByRole('status')).toHaveText('선수 명단을 저장했어요.');
+  await page.locator('.team-A').getByLabel('김민수').check();
+  await expect(page.locator('.team-B').getByLabel('김민수')).toBeDisabled();
+  await page.locator('.team-A').getByLabel('이준호').check();
+  await page.locator('.team-B').getByLabel('박지훈').check();
+  await page.locator('.team-B').getByLabel('최현우').check();
+  await page.getByLabel('A팀 승리').check();
+  await page.getByRole('button', { name: '경기 결과 저장' }).click();
+  await expect(page.locator('.match-card')).toHaveCount(1);
+  await expect(page.locator('.match-card')).toContainText('김민수 · 이준호');
+  await expect(page.locator('.match-card .win')).toHaveText('승');
+  await page.reload();
+  await page.locator('.day-card').click();
+  await expect(page.locator('.match-card')).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: 'test-results/matchday-mobile.png', fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.screenshot({ path: 'test-results/matchday-desktop.png', fullPage: true });
+  await page.getByRole('button', { name: '매치데이 목록' }).click();
+  await page.getByRole('button', { name: '오늘의 매치데이 열기' }).click();
+  await expect(page.locator('.match-card')).toHaveCount(1);
+  await page.getByRole('button', { name: '로그아웃' }).click();
+  await expect(page.getByRole('button', { name: '로그인 →' })).toBeVisible();
+  expect(errors).toEqual([]);
+});
